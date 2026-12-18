@@ -5,7 +5,7 @@
 
 const STORAGE_URL_KEY = "tickertone_proxy_url";
 const STORAGE_MODE_KEY = "tickertone_feed_mode";
-const DEFAULT_PROXY_URL = ""; // Set to deployed proxy URL once hosted (e.g. "https://tickertone-proxy.onrender.com")
+const DEFAULT_PROXY_URL = "https://tickertone-proxy.onrender.com";
 
 function resolveProxyUrl() {
   const params = new URLSearchParams(window.location.search);
@@ -46,14 +46,16 @@ export function mountLiveToggle() {
   if (!controls || document.getElementById("feedSeg")) return;
 
   let proxyUrl = resolveProxyUrl();
-  let feedMode = "sim";
-  try {
-    const savedMode = localStorage.getItem(STORAGE_MODE_KEY);
-    if (savedMode === "live" && proxyUrl) feedMode = "live";
-  } catch {}
-  if (new URLSearchParams(window.location.search).get("mode") === "live" && proxyUrl) {
-    feedMode = "live";
-  }
+  // Default to Live whenever a proxy URL is available, unless the visitor
+  // explicitly chose Simulated (saved "sim" or ?mode=sim).
+  let savedMode = null;
+  try { savedMode = localStorage.getItem(STORAGE_MODE_KEY); } catch {}
+  const modeParam = new URLSearchParams(window.location.search).get("mode");
+  let feedMode = proxyUrl ? "live" : "sim";
+  if (savedMode === "sim") feedMode = "sim";
+  if (savedMode === "live" && proxyUrl) feedMode = "live";
+  if (modeParam === "sim") feedMode = "sim";
+  if (modeParam === "live" && proxyUrl) feedMode = "live";
 
   let ws = null;
   let sse = null;
