@@ -1,0 +1,18 @@
+{
+  "name": "tickertone-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Live market-data backend proxy for TickerTone (Polygon.io primary, Alpaca fallback)",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
