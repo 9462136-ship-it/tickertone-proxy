@@ -151,3 +151,33 @@ test("getGlobal: all regions present with source + delayed flags", async () => {
   assert.equal(s.configured, true);
   assert.equal(s.activeSymbols, TRACKED_SYMBOLS.length);
 });
+
+test("search: maps results, caps at 8, caches 5 minutes", async () => {
+  const { parseSearch, normalizeSearchQuery } = await import("../yahoo-global.mjs");
+  assert.equal(normalizeSearchQuery("  Home \u0000 Depot  "), "Home Depot");
+  const quotes = Array.from({ length: 12 }, (_, i) => ({ symbol: "s" + i, shortname: "Name " + i, quoteType: "EQUITY", exchDisp: "NYSE" }));
+  assert.equal(parseSearch({ quotes }).length, 8);
+  assert.deepEqual(parseSearch({ quotes: [{ symbol: "hd", longname: "The Home Depot, Inc.", quoteType: "EQUITY", exchDisp: "NYSE" }] }), [
+    { symbol: "HD", name: "The Home Depot, Inc.", type: "EQUITY", exchange: "NYSE" },
+  ]);
+
+  let clock = 0;
+  let calls = 0;
+  const fetchImpl = async (url) => {
+    calls++;
+    assert.match(url, /\/v1\/finance\/search\?q=Home%20Depot&quotesCount=8&newsCount=0/);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ quotes: [{ symbol: "HD", shortname: "Home Depot, Inc. (The)", quoteType: "EQUITY", exchDisp: "NYSE" }] }) };
+  };
+  const y = new YahooGlobal({ fetchImpl, now: () => clock });
+  assert.deepEqual(await y.search(""), []);
+  const a = await y.search("Home Depot");
+  assert.equal(a[0].symbol, "HD");
+  await y.search("home depot");
+  assert.equal(calls, 1, "cached within 5 min, case-insensitive");
+  clock += 299_000;
+  await y.search("Home Depot");
+  assert.equal(calls, 1);
+  clock += 2_000;
+  await y.search("Home Depot");
+  assert.equal(calls, 2, "refetch after 5 min");
+});

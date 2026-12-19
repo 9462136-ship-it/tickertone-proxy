@@ -257,6 +257,30 @@ export function createProxyServer({
       return;
     }
 
+    if (url.pathname === "/api/search") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      if (!yahoo) {
+        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Yahoo global data disabled" }));
+        return;
+      }
+      yahoo
+        .search(url.searchParams.get("q") || "")
+        .then((results) => {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" });
+          res.end(JSON.stringify(results));
+        })
+        .catch((err) => {
+          res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "yahoo search unavailable", detail: String(err?.message || err), source: "yahoo_public" }));
+        });
+      return;
+    }
+
     if (url.pathname === "/snapshot") {
       const snap = normalizer.snapshot();
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -281,7 +305,7 @@ export function createProxyServer({
     }
 
     res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ error: "Not found", endpoints: ["/health", "/snapshot", "/events", "/ws", "/api/global", "/api/quotes"] }));
+    res.end(JSON.stringify({ error: "Not found", endpoints: ["/health", "/snapshot", "/events", "/ws", "/api/global", "/api/quotes", "/api/search"] }));
   });
 
   const wss = new WebSocketServer({ noServer: true });

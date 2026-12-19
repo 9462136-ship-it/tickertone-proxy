@@ -172,6 +172,39 @@ export function aggregateRegion(region, quotes, deadband = 0.1) {
   };
 }
 
+export const YAHOO_SEARCH_BASE = "https://query1.finance.yahoo.com/v1/finance/search";
+export const MAX_SEARCH_RESULTS = 8;
+
+// Normalize a search query: trim, collapse whitespace, cap length, drop control chars.
+export function normalizeSearchQuery(raw) {
+  const q = String(raw ?? "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 64);
+  return q;
+}
+
+export function parseSearch(payload, max = MAX_SEARCH_RESULTS) {
+  const quotes = payload && Array.isArray(payload.quotes) ? payload.quotes : [];
+  const out = [];
+  const seen = new Set();
+  for (const q of quotes) {
+    if (!q || typeof q.symbol !== "string") continue;
+    const symbol = q.symbol.trim().toUpperCase();
+    if (!symbol || seen.has(symbol)) continue;
+    seen.add(symbol);
+    out.push({
+      symbol,
+      name: q.shortname || q.longname || q.shortName || q.longName || symbol,
+      type: q.quoteType || q.typeDisp || null,
+      exchange: q.exchDisp || q.exchange || null,
+    });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 export class YahooGlobal {
   constructor({
     fetchImpl = globalThis.fetch,
@@ -183,6 +216,8 @@ export class YahooGlobal {
     timeoutMs = 10_000,
     maxCustomSymbols = 60,
     deadband = 0.1,
+    searchTtlMs = 300_000,
+    searchCacheMax = 200,
     logger = console,
   } = {}) {
     this.fetchImpl = fetchImpl;
@@ -194,6 +229,10 @@ export class YahooGlobal {
     this.timeoutMs = timeoutMs;
     this.maxCustomSymbols = maxCustomSymbols;
     this.deadband = deadband;
+    this.searchTtlMs = searchTtlMs;
+    this.searchCacheMax = searchCacheMax;
+    this.searchCache = new Map(); // query(lower) -> { results, at }
+    this.searchInflight = new Map();
     this.logger = logger;
     this.cache = new Map(); // symbol -> { quote, fetchedAt }
     this.errors = new Map(); // symbol -> { error, at }
@@ -344,6 +383,47 @@ export class YahooGlobal {
     }
     const overall = aggregateRegion("all", quotes, this.deadband);
     return { ...overall, regions, ...base };
+  }
+
+  // Autocomplete search (company/asset name -> symbol). Cached 5 minutes.
+  async search(rawQuery) {
+    const q = normalizeSearchQuery(rawQuery);
+    if (!q) return [];
+    const key = q.toLowerCase();
+    const hit = this.searchCache.get(key);
+    if (hit && this.now() - hit.at < this.searchTtlMs) return hit.results;
+    if (this.searchInflight.has(key)) return this.searchInflight.get(key);
+    const p = (async () => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), this.timeoutMs);
+      try {
+        const url = YAHOO_SEARCH_BASE + "?q=" + encodeURIComponent(q) + "&quotesCount=" + MAX_SEARCH_RESULTS + "&newsCount=0";
+        const res = await this.fetchImpl(url, {
+          headers: { "User-Agent": YAHOO_USER_AGENT, Accept: "application/json" },
+          signal: ctrl.signal,
+        });
+        if (!res.ok) throw new Error("yahoo search http " + res.status);
+        const results = parseSearch(JSON.parse(await res.text()));
+        if (this.searchCache.size >= this.searchCacheMax) {
+          const oldest = this.searchCache.keys().next().value;
+          if (oldest !== undefined) this.searchCache.delete(oldest);
+        }
+        this.searchCache.delete(key);
+        this.searchCache.set(key, { results, at: this.now() });
+        return results;
+      } catch (err) {
+        if (hit) return hit.results; // serve stale on failure
+        throw err;
+      } finally {
+        clearTimeout(t);
+      }
+    })();
+    this.searchInflight.set(key, p);
+    try {
+      return await p;
+    } finally {
+      this.searchInflight.delete(key);
+    }
   }
 
   summary() {
