@@ -8,6 +8,7 @@ import { WebSocketServer } from "ws";
 import { MarketNormalizer, DESKS, ALL_SYMBOLS } from "./normalizer.mjs";
 import { PolygonProvider } from "./providers/polygon.mjs";
 import { AlpacaProvider } from "./providers/alpaca.mjs";
+import { YahooGlobal, sanitizeSymbols, REGION_KEYS, MAX_QUOTE_SYMBOLS } from "./yahoo-global.mjs";
 
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://tickertone.app",
@@ -124,6 +125,8 @@ export function createProxyServer({
   polygon = null,
   alpaca = null,
   primaryPreference = (process.env.PRIMARY_PROVIDER || "auto").toLowerCase(),
+  yahooGlobal = null,
+  enableYahooGlobal = true,
 } = {}) {
   const polygonProvider = polygon || new PolygonProvider({ normalizer });
   const alpacaProvider = alpaca || new AlpacaProvider({ normalizer });
@@ -138,6 +141,9 @@ export function createProxyServer({
   const wsClients = new Set();
   const startedAt = Date.now();
   let broadcastTimer = null;
+
+  // Yahoo public global/multi-asset quotes (additive; independent of Alpaca streaming).
+  const yahoo = yahooGlobal || (enableYahooGlobal ? new YahooGlobal() : null);
 
   function applyCors(req, res) {
     const origin = req.headers.origin;
@@ -177,9 +183,77 @@ export function createProxyServer({
           sse: sseClients.size,
         },
         ...orchestrator.status(),
+        ...(yahoo ? { yahooGlobal: yahoo.summary() } : {}),
       });
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(body);
+      return;
+    }
+
+    if (url.pathname === "/api/global") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      if (!yahoo) {
+        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Yahoo global data disabled" }));
+        return;
+      }
+      const region = (url.searchParams.get("region") || "all").toLowerCase();
+      if (!REGION_KEYS.includes(region)) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "invalid region", regions: REGION_KEYS }));
+        return;
+      }
+      yahoo
+        .getGlobal(region)
+        .then((body) => {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=15" });
+          res.end(JSON.stringify(body));
+        })
+        .catch((err) => {
+          res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "yahoo unavailable", detail: String(err?.message || err), source: "yahoo_public" }));
+        });
+      return;
+    }
+
+    if (url.pathname === "/api/quotes") {
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        res.writeHead(405, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Method not allowed" }));
+        return;
+      }
+      if (!yahoo) {
+        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Yahoo global data disabled" }));
+        return;
+      }
+      const { symbols, rejected } = sanitizeSymbols(url.searchParams.get("symbols") || "", MAX_QUOTE_SYMBOLS);
+      if (!symbols.length) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "symbols required (comma-separated, up to 10)", rejected }));
+        return;
+      }
+      yahoo
+        .getQuotes(symbols, { ttl: 15_000 })
+        .then((quotes) => {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=15" });
+          res.end(JSON.stringify({
+            quotes,
+            count: quotes.length,
+            rejected,
+            source: "yahoo_public",
+            delayed: true,
+            updatedAt: new Date().toISOString(),
+          }));
+        })
+        .catch((err) => {
+          res.writeHead(502, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "yahoo unavailable", detail: String(err?.message || err), source: "yahoo_public" }));
+        });
       return;
     }
 
@@ -207,7 +281,7 @@ export function createProxyServer({
     }
 
     res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-    res.end(JSON.stringify({ error: "Not found", endpoints: ["/health", "/snapshot", "/events", "/ws"] }));
+    res.end(JSON.stringify({ error: "Not found", endpoints: ["/health", "/snapshot", "/events", "/ws", "/api/global", "/api/quotes"] }));
   });
 
   const wss = new WebSocketServer({ noServer: true });
@@ -256,6 +330,11 @@ export function createProxyServer({
 
   async function start() {
     await orchestrator.start();
+    if (yahoo) {
+      try {
+        yahoo.start();
+      } catch {}
+    }
     broadcastTimer = setInterval(broadcast, broadcastMs);
     await new Promise((resolve) => server.listen(port, host, resolve));
     const addr = server.address();
@@ -267,6 +346,7 @@ export function createProxyServer({
       clearInterval(broadcastTimer);
       broadcastTimer = null;
     }
+    if (yahoo) yahoo.stop();
     orchestrator.stop();
     for (const res of sseClients) {
       try {
@@ -284,7 +364,7 @@ export function createProxyServer({
     await new Promise((resolve) => server.close(resolve));
   }
 
-  return { server, wss, normalizer, orchestrator, start, stop };
+  return { server, wss, normalizer, orchestrator, start, stop, yahoo };
 }
 
 const isMain = process.argv[1] && new URL(import.meta.url).pathname === process.argv[1];
