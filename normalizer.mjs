@@ -2,6 +2,8 @@
 // Produces snapshots matching the exact schema expected by TickerTone's
 // in-browser Web Audio engine (AudioEngine.applySnapshot) and UI readouts.
 
+import { surgeFromMinuteBars, emptySurge, SURGE_RATIO } from "./volume-surge.mjs";
+
 export const DESKS = [
   { id: "tech", index: 1, name: "Tech & AI Momentum", short: "Tech", pan: 0.28, color: "#7ec8e3" },
   { id: "energy", index: 2, name: "Energy, Weather & Commodities", short: "Energy", pan: 0, color: "#d4a574" },
@@ -271,6 +273,7 @@ export class MarketNormalizer {
     if (Number.isFinite(askSize) && askSize >= 0) st.askSize = askSize;
 
     st.lastUpdateMs = ts;
+    this.notePrice(st, ts);
 
     // Fallback VIX estimation from VIXY if direct I:VIX is unavailable
     if (st.symbol === VIX_PROXY_ETF && this.vixSource !== "index" && st.price > 0 && st.prevClose > 0) {
@@ -317,6 +320,8 @@ export class MarketNormalizer {
 
     st.tradeCount += 1;
     st.lastUpdateMs = ts;
+    if (sz > 0) this.addMinuteVolume(st, ts, sz);
+    this.notePrice(st, ts);
 
     if (st.symbol === BENCHMARK_SYMBOL && st.prevClose > 0 && st.lastPrice > 0) {
       const dropPct = (p - st.lastPrice) / st.lastPrice;
@@ -339,6 +344,97 @@ export class MarketNormalizer {
       if (st.vwap <= 0) st.vwap = st.price;
     }
     st.lastUpdateMs = ts;
+  }
+
+  // Rolling 1-minute volume buckets per symbol (IEX trade sizes), keyed by minute start (sec).
+  addMinuteVolume(st, ts, size) {
+    const t = Number.isFinite(ts) ? ts : this.nowFn();
+    const minute = Math.floor(t / 60000) * 60;
+    if (!st.minuteVol) st.minuteVol = new Map();
+    if (!st.minuteBars) st.minuteBars = new Map();
+    st.minuteVol.set(minute, (st.minuteVol.get(minute) || 0) + size);
+    if (st.minuteVol.size > 40) {
+      const keys = [...st.minuteVol.keys()].sort((a, b) => a - b);
+      for (const k of keys.slice(0, keys.length - 40)) st.minuteVol.delete(k);
+    }
+  }
+
+  // Official minute bar (Alpaca bars channel / snapshot minuteBar): { t (ms or ISO), v, o, c }.
+  ingestMinuteBar({ symbol, t, v, o, c }) {
+    const st = this.getSymbol(symbol);
+    if (!st) return;
+    const ms = typeof t === "string" ? Date.parse(t) : Number(t);
+    const vol = Number(v);
+    if (!Number.isFinite(ms) || !Number.isFinite(vol) || vol < 0) return;
+    const minute = Math.floor(ms / 60000) * 60;
+    if (!st.minuteBars) st.minuteBars = new Map();
+    const prev = st.minuteBars.get(minute);
+    // Keep the largest reading for a minute (a bar updates as the minute progresses).
+    st.minuteBars.set(minute, { v: prev ? Math.max(prev.v, vol) : vol, o: Number.isFinite(o) ? o : prev ? prev.o : null, c: Number.isFinite(c) ? c : null });
+    if (st.minuteBars.size > 40) {
+      const keys = [...st.minuteBars.keys()].sort((a, b) => a - b);
+      for (const k of keys.slice(0, keys.length - 40)) st.minuteBars.delete(k);
+    }
+  }
+
+  // Recent price history for the 60s move fallback.
+  notePrice(st, ts) {
+    if (!(st.price > 0)) return;
+    if (!st.priceHist) st.priceHist = [];
+    const t = Number.isFinite(ts) ? ts : this.nowFn();
+    const last = st.priceHist[st.priceHist.length - 1];
+    if (last && t - last.t < 5000 && last.p === st.price) return;
+    st.priceHist.push({ t, p: st.price });
+    while (st.priceHist.length > 2 && t - st.priceHist[0].t > 180000) st.priceHist.shift();
+  }
+
+  symbolVolumeSurge(symbol, nowMs = this.nowFn()) {
+    const st = this.symbols.get(String(symbol || "").toUpperCase());
+    if (!st) return emptySurge("unknown_symbol");
+    const nowSec = nowMs / 1000;
+    const currentMinute = Math.floor(nowSec / 60) * 60;
+    const minutes = new Set([...(st.minuteVol ? st.minuteVol.keys() : []), ...(st.minuteBars ? st.minuteBars.keys() : [])]);
+    if (!minutes.size) return emptySurge("no_volume");
+    const bars = [...minutes]
+      .sort((a, b) => a - b)
+      .filter((m) => m < currentMinute) // only completed minutes
+      .map((m) => {
+        const bar = st.minuteBars && st.minuteBars.get(m);
+        const tv = st.minuteVol ? st.minuteVol.get(m) : undefined;
+        // Prefer the official minute bar when present, else the trade-size bucket.
+        const v = bar ? bar.v : tv || 0;
+        return { t: m, v, o: bar ? bar.o : null, c: bar ? bar.c : null };
+      });
+    // Only evaluate minutes inside the tracked window; fill gaps between first and last as zero.
+    if (bars.length) {
+      const filled = [];
+      for (let m = bars[0].t; m <= bars[bars.length - 1].t; m += 60) {
+        const hit = bars.find((b) => b.t === m);
+        filled.push(hit || { t: m, v: 0, o: null, c: null });
+      }
+      bars.length = 0;
+      bars.push(...filled);
+    }
+    // Direction: live price vs VWAP, falling back to the recent 60s move.
+    let velocity60sPct = null;
+    const hist = st.priceHist || [];
+    if (hist.length >= 2) {
+      let ref = hist[0];
+      for (let i = hist.length - 1; i >= 0; i--) {
+        ref = hist[i];
+        if (nowMs - hist[i].t >= 60000) break;
+      }
+      if (ref && ref.p > 0 && ref !== hist[hist.length - 1]) velocity60sPct = ((st.price - ref.p) / ref.p) * 100;
+    }
+    // Put VWAP ahead of the generic order by passing it as the bar body comparison.
+    const haveVwap = st.vwap > 0 && st.price > 0;
+    const surge = surgeFromMinuteBars(bars, {
+      nowMs,
+      direction: haveVwap
+        ? { barOpen: st.vwap, barClose: st.price, velocity60sPct: Math.abs(st.price - st.vwap) > 1e-9 ? null : velocity60sPct, price: st.price, vwap: st.vwap }
+        : { velocity60sPct },
+    });
+    return { ...surge, symbol: st.symbol };
   }
 
   ingestAggregate({ symbol, open, high, low, close, volume, vwap, ts = this.nowFn() }) {
@@ -531,7 +627,24 @@ export class MarketNormalizer {
       this.lastRegime = regime;
     }
 
+    const surgeBySymbol = new Map();
+    const tickerSurges = [];
+    for (const [sym, st] of this.symbols) {
+      if (!(st.price > 0)) continue;
+      const vs = this.symbolVolumeSurge(sym, nowMs);
+      surgeBySymbol.set(sym, vs);
+      tickerSurges.push({ symbol: sym, price: st.price, vwap: st.vwap > 0 ? st.vwap : null, changePct: Math.round(this.symbolChangePct(sym) * 10000) / 10000, volumeSurge: vs });
+    }
+    tickerSurges.sort((a, b) => (b.volumeSurge.ratio || 0) - (a.volumeSurge.ratio || 0));
+
     const desks = this.computeDeskMetrics(regime);
+    for (const d of desks) {
+      const syms = DESK_SYMBOLS[d.id] || [BENCHMARK_SYMBOL];
+      d.symbols = syms.map((sym) => ({ symbol: sym, volumeSurge: surgeBySymbol.get(sym) || emptySurge("no_data") }));
+      // Desk badge = its strongest active surge, else its highest-ratio symbol.
+      const ranked = d.symbols.slice().sort((a, b) => (Number(b.volumeSurge.active) - Number(a.volumeSurge.active)) || ((b.volumeSurge.ratio || 0) - (a.volumeSurge.ratio || 0)));
+      d.volumeSurge = ranked.length ? { symbol: ranked[0].symbol, ...ranked[0].volumeSurge } : emptySurge("no_data");
+    }
     const firingDesks = desks.filter((d) => d.firing && !d.muted);
     const leadDesk = firingDesks.slice().sort((a, b) => b.conviction - a.conviction)[0] ?? null;
 
@@ -579,6 +692,10 @@ export class MarketNormalizer {
       source: this.source,
       asOf: new Date(nowMs).toISOString(),
       symbolsActive,
+      // Per-ticker 1-minute volume surges (Alpaca IEX trades / minute bars).
+      tickers: tickerSurges,
+      surges: tickerSurges.filter((t) => t.volumeSurge && t.volumeSurge.active).map((t) => ({ symbol: t.symbol, ...t.volumeSurge })),
+      surgeThreshold: SURGE_RATIO,
     };
   }
 }

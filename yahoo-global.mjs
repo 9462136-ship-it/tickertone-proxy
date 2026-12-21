@@ -4,6 +4,8 @@
 // 24/7 crypto, FX) as delayed public quotes. Fully independent of the
 // Alpaca IEX streaming path: failures here never affect the live tape.
 
+import { yahooVolumeSurge } from "./volume-surge.mjs";
+
 export const YAHOO_SOURCE = "yahoo_public";
 export const YAHOO_CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart/";
 export const YAHOO_USER_AGENT =
@@ -133,6 +135,7 @@ export function parseChart(symbol, payload, nowMs = Date.now()) {
     marketState: inferMarketState(meta, Math.floor(nowMs / 1000)),
     currency: meta.currency || null,
     name: meta.shortName || meta.longName || null,
+    volumeSurge: yahooVolumeSurge(payload, { nowMs, velocity60sPct }),
     marketTime: Number.isFinite(marketTime) ? new Date(marketTime * 1000).toISOString() : null,
     updatedAt: new Date(nowMs).toISOString(),
     source: YAHOO_SOURCE,

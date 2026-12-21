@@ -201,6 +201,9 @@ export class AlpacaProvider {
         ts: ev.t ? Date.parse(ev.t) : Date.now(),
       });
     } else if (ev.T === "b") {
+      if (typeof this.normalizer.ingestMinuteBar === "function") {
+        this.normalizer.ingestMinuteBar({ symbol: ev.S, t: ev.t, v: ev.v, o: ev.o, c: ev.c });
+      }
       this.normalizer.ingestAggregate({
         symbol: ev.S,
         open: ev.o,
@@ -247,6 +250,10 @@ export class AlpacaProvider {
         askSize: snap.latestQuote?.as,
         ts: Date.now(),
       });
+      // Latest minute bar volume feeds the per-symbol volume surge detector.
+      if (snap.minuteBar && typeof this.normalizer.ingestMinuteBar === "function") {
+        this.normalizer.ingestMinuteBar({ symbol, t: snap.minuteBar.t, v: snap.minuteBar.v, o: snap.minuteBar.o, c: snap.minuteBar.c });
+      }
     }
   }
 
